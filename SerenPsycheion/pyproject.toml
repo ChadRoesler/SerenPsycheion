@@ -21,7 +21,9 @@ dependencies = [
     # the request log, and seren_sinew.soma: the wire to the body, spelled once
     # 5.8.0: build-ups, the face's sounds, the hand in the feed. 5.10.0: appendages (the Night
     # card's per-appendage ceilings come from SomaRobot.appendages()), night.appendages, power.
-    "seren-sinew>=5.10.0,<6",
+    # 5.11.0: bodies (Studio's body picker sends through SomaRobot.via_soma; build-ups follow the
+    # driven body with SomaVoice.bodies and SomaRobot.move_to).
+    "seren-sinew>=5.11.0,<6",
     # making faces (seren_psycheion/faces): reading and compositing PNGs, and LVGL's converter
     "Pillow>=10.0",
     "pypng>=0.20220715",

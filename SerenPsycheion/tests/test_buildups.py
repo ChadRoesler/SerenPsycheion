@@ -247,6 +247,93 @@ def test_one_that_fills_in_work_hours_says_why_it_didnt_fire():
     assert asyncio.run(r.step()) == [] and r.last_skipped["tip"] == "it's work hours"
 
 
+# -- who is in the body (SerenSoma docs/bodies.md, 25 Nov 2026) --------------------------------------
+
+def _table(occupant="wren", bench=False, name="one"):
+    return NS(driven=name, bodies=[NS(name=name, occupant=occupant, bench=bench, driven=True)],
+              get=lambda n: NS(name=name, occupant=occupant, bench=bench, driven=True) if n == name else None)
+
+
+class BodyVoice(FakeVoice):
+    """A voice server with the body table; `tables` is what it answers, one per ask (the last repeats)."""
+    def __init__(self, tables, **kw):
+        super().__init__(**kw)
+        self.tables = list(tables)
+
+    async def bodies(self):
+        t = self.tables[0]
+        if len(self.tables) > 1:
+            self.tables.pop(0)
+        if isinstance(t, Exception):
+            raise t
+        return t
+
+
+def _scratch(start_s, n):
+    return [{"kind": "scritch", "scratching": True, "t_ms": (start_s + t) * 1000, "ms": 200} for t in range(n)]
+
+
+def test_a_vacant_body_counts_nothing_and_reads_past_what_touched_it():
+    quiet = NS(down=False, from_ms=None, to_ms=None)
+    voice = BodyVoice([_table(occupant=None)], feed=[NS(events=_scratch(0, 7), last=7, hand=quiet)])
+    r = _runner(FakeRobot({"tip": B(seconds=5)}), voice)
+    r.caught_up = True
+    assert asyncio.run(r.step()) == [] and r.after_seq == 7        # read past, so moving in later can't count it
+    assert r.counters["tip"].progress() == 0.0 and r.describe()["body"]["why_not"] == "the body is vacant"
+
+
+def test_a_bench_body_counts_nothing_either():
+    voice = BodyVoice([_table(bench=True)],
+                      feed=[NS(events=_scratch(0, 7), last=7, hand=NS(down=False, from_ms=None, to_ms=None))])
+    r = _runner(FakeRobot({"tip": B(seconds=5)}), voice)
+    r.caught_up = True
+    assert asyncio.run(r.step()) == [] and r.unworn == "it's a bench body"
+
+
+def test_a_new_occupant_starts_with_empty_meters():
+    # Scratching the last occupant got must not fire into whoever moved in.
+    quiet = NS(down=False, from_ms=None, to_ms=None)
+    voice = BodyVoice([_table("wren"), _table("other")],
+                      feed=[NS(events=_scratch(0, 4), last=4, hand=quiet), NS(events=_scratch(4, 2), last=6, hand=quiet)])
+    clock = iter(range(0, 10_000, 100))
+    r = _runner(FakeRobot({"tip": B(seconds=5)}), voice, clock=lambda: float(next(clock)))
+    r.caught_up = True
+    assert asyncio.run(r.step()) == [] and r.counters["tip"].progress() > 0.5     # wren: 3.2 s of 5
+    fired = asyncio.run(r.step())                                                 # now someone else is in it
+    assert fired == [] and r.occupant == "other" and r.counters["tip"].progress() < 0.5
+
+
+def test_a_soma_from_before_the_body_table_is_one_body_worn_by_wren():
+    req = httpx.Request("GET", "http://voice/bodies")
+    gone = httpx.HTTPStatusError("no", request=req, response=httpx.Response(404, request=req))
+    voice = BodyVoice([gone], feed=[NS(events=_scratch(0, 7), last=7, hand=NS(down=False, from_ms=None, to_ms=None))])
+    r = _runner(FakeRobot({"tip": B(seconds=5)}), voice)
+    r.caught_up = True
+    assert asyncio.run(r.step()) == ["tip"] and r.occupant == "wren"
+
+
+def test_it_follows_the_driven_body_to_a_new_address_before_asking_the_robot_anything():
+    # 30 Nov 2026: the beta body came back on a new DHCP lease (.154); Soma followed it, Psycheion kept
+    # calling .201. The table is read first, so a robot gone from its old address doesn't block it.
+    class Moving(FakeRobot):
+        url = "http://192.168.0.201:8080"
+        def move_to(self, url):
+            moved, self.url = url != self.url, url
+            return moved
+        async def touch_spots(self):
+            if self.url.endswith(".201:8080"):
+                raise httpx.ConnectError("nobody at the old address")
+            return await super().touch_spots()
+    table = _table()
+    table.bodies[0].url = "http://192.168.0.154:8080"
+    table.get = lambda n: table.bodies[0]
+    robot = Moving({"tip": B(seconds=5)})
+    r = _runner(robot, BodyVoice([table]))
+    r.caught_up = True
+    asyncio.run(r.step())
+    assert robot.url == "http://192.168.0.154:8080" and "tip" in r.face
+
+
 def test_a_fresh_start_doesnt_count_what_hands_did_before_it_was_up():
     # 19 Nov 2026: a restart at 13:59:44 logged three "filled" lines by 13:59:46, all from touches the
     # voice server had kept from before. Out of work hours that is the face tipping over at a deploy.

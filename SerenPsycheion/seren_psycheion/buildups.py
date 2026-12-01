@@ -89,6 +89,7 @@ class Buildups:
 
     FACE_EVERY_S = 30.0       # how often to look at what the face declares again (a new face, a reboot)
     HOUSE_EVERY_S = 60.0      # how often to read the work hours again
+    BODY_EVERY_S = 10.0       # how often to ask Soma who is wearing the body (docs/bodies.md in SerenSoma)
 
     def __init__(self, robot, voice, *, enabled: bool = True, poll: float = 1.0,
                  clock: Callable[[], float] = time.monotonic, local: Callable[[], Any] = time.localtime,
@@ -108,6 +109,15 @@ class Buildups:
         self.face_at = -1e12
         self.house: dict[str, Any] = {}
         self.house_at = -1e12
+        # The body these build-ups are on: Soma's driven body, and who wears it. A build-up is the
+        # occupant's (it comes with their face) on that body's head, so: a vacant or bench body counts
+        # nothing, and a change of occupant empties every meter, or the scratching the last one got
+        # would fire into whoever moved in. ("wren", False) until Soma says otherwise, which is also
+        # what a Soma or a Sinew from before the body table gets: today's behaviour, unchanged.
+        self.body: Optional[str] = None
+        self.occupant: Optional[str] = "wren"
+        self.bench = False
+        self.body_at = -1e12
         self.errors = 0
 
     # -- what the face says --------------------------------------------------------------------------
@@ -126,6 +136,48 @@ class Buildups:
         spots = await self.robot.touch_spots()
         self.set_face(spots.buildups)
         self.face_at = self.clock()
+
+    # -- who is in the body ---------------------------------------------------------------------------
+
+    def set_body(self, name: Optional[str], occupant: Optional[str], bench: bool) -> bool:
+        """What Soma says about the driven body. Empties the meters when who-is-in-it changes; True if so."""
+        changed = (occupant, bench) != (self.occupant, self.bench)
+        if changed:
+            log.info("build-ups: body %s is %s now%s; meters emptied", name or "?",
+                     f"worn by {occupant}" if occupant else "vacant", " (bench)" if bench else "")
+            self.counters = {n: counter_for(b) for n, b in self.face.items()}
+        self.body, self.occupant, self.bench = name, occupant, bench
+        return changed
+
+    async def refresh_body(self) -> None:
+        self.body_at = self.clock()
+        ask = getattr(self.voice, "bodies", None)
+        if ask is None:                            # a Sinew from before the body table
+            return
+        try:
+            table = await ask()
+        except Exception as e:  # noqa: BLE001
+            if getattr(getattr(e, "response", None), "status_code", None) == 404:
+                return                             # a Soma from before it: one body, worn by wren
+            raise                                  # Soma away: keep what was last known
+        driven = table.get(table.driven) if table.driven else next((b for b in table.bodies if b.driven), None)
+        if driven is not None:
+            # Soma follows its driven body to wherever it checked in from (a new DHCP lease); this
+            # robot client is the whole app's, so the console and Face Studio follow it too.
+            move = getattr(self.robot, "move_to", None)
+            url = getattr(driven, "url", "")
+            if move is not None and url and move(url):
+                log.info("robot: body %s is at %s now; following it", driven.name, url)
+            self.set_body(driven.name, driven.occupant, bool(driven.bench))
+
+    @property
+    def unworn(self) -> Optional[str]:
+        """Why this body counts no build-ups, or None when someone is in it."""
+        if self.bench:
+            return "it's a bench body"
+        if not self.occupant:
+            return "the body is vacant"
+        return None
 
     # -- counting ------------------------------------------------------------------------------------
 
@@ -228,6 +280,10 @@ class Buildups:
 
     async def step(self) -> list[str]:
         """One pass: the face if it's time, the feed, and whatever filled. Returns what fired."""
+        # The body first: a robot on a new lease can't answer for its face at the old address, so
+        # asking Soma where it is now has to come before anything is asked of the robot itself.
+        if self.clock() - self.body_at > self.BODY_EVERY_S:
+            await self.refresh_body()
         if self.clock() - self.face_at > self.FACE_EVERY_S:
             await self.refresh_face()
         feed = await self.voice.touch(after=self.after_seq)
@@ -242,6 +298,8 @@ class Buildups:
             self.after_seq = 0
             return []
         self.after_seq = feed.last
+        if self.unworn:                            # read past what touched it, and count none of it
+            return []
         fired = []
         for name in self.feed([vars(e) if not isinstance(e, dict) else e for e in feed.events], feed.hand):
             why = await self.why_not()
@@ -271,6 +329,8 @@ class Buildups:
         return {
             "enabled": self.enabled,
             "firing": self.firing,
+            "body": {"name": self.body, "occupant": self.occupant, "bench": self.bench, "counting": not self.unworn,
+                     "why_not": self.unworn},
             "buildups": [{
                 "name": name, "touch": b.touch, "seconds": b.seconds, "pose": b.pose, "after": b.after,
                 "sound": b.sound, "running": self.counters[name].running,

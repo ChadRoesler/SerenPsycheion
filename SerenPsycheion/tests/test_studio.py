@@ -39,6 +39,10 @@ class Robot:
             return httpx.Response(200, json={"ok": True, "firmware": "x", "uptimeMs": self.up,
                                              "facePush": "installed a new face: 89 files" if self.up < 1000 else None})
         if path == "/api/face":
+            # as the firmware: a bundle without its checksum header is refused (30 Nov 2026: Soma's
+            # pass-through dropped X-Face-Crc32 and the beta said exactly this)
+            if not request.headers.get("X-Face-Crc32"):
+                return httpx.Response(400, json={"error": "expected a bundle and an X-Face-Crc32 header"})
             self.got = request.content
             return httpx.Response(200, json={"ok": True, "bytes": len(request.content)})
         if path == "/api/reboot":
@@ -312,3 +316,92 @@ def test_a_tried_pose_is_held_until_its_let_go(tmp_path):
     held, let_go = robot.poses
     assert held["name"] == "smug" and held["hold"] is True and "rest" not in held
     assert let_go["name"] == "neutral" and let_go["hold"] is False
+
+
+# -- the body picker: another body, through Soma's pass-through (30 Nov 2026) ----------------------
+
+class Soma:
+    """Soma's voice server: the body table, and /robots/<name>/api/... in front of each body's robot."""
+
+    def __init__(self):
+        self.robots = {"beta": Robot()}
+        self.seen = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        self.seen.append((path, request.headers.get("Authorization"), request.headers.get("X-StackChan-Token")))
+        if path == "/bodies":
+            return httpx.Response(200, json={"driven": "main", "bodies": [
+                {"name": "main", "url": "http://bot:8080", "occupant": "wren", "driven": True},
+                {"name": "beta", "url": "http://10.0.0.202:8080", "occupant": "wren", "bench": True}]})
+        if path.startswith("/robots/"):
+            name, rest = path[len("/robots/"):].split("/", 1)
+            if name not in self.robots:
+                return httpx.Response(404, json={"detail": f"no body called {name}"})
+            # as Soma 1.5.1.dev8: the request's own X- headers pass, a robot token from the caller doesn't
+            keep = {k: v for k, v in request.headers.items()
+                    if k.lower().startswith("x-") and k.lower() != "x-stackchan-token"}
+            fwd = httpx.Request(request.method, "http://robot/" + rest, content=request.content,
+                                headers={**keep, "Content-Type": request.headers.get("Content-Type", "")})
+            return self.robots[name](fwd)
+        return httpx.Response(404)
+
+
+def _with_soma(tmp_path, monkeypatch, robot=None):
+    soma = Soma()
+    real = studio.SomaRobot.via_soma.__func__
+
+    def via(cls, url, bearer, body="driven", **kw):
+        return real(cls, url, bearer, body, transport=httpx.MockTransport(soma), **kw)
+    monkeypatch.setattr(studio.SomaRobot, "via_soma", classmethod(via))
+    cfg = PsycheionConfig(server=ServerConfig(host="127.0.0.1", port=7429, bearer_token=BEARER),
+                          soma=SomaConfig(robot=Endpoint(url="http://bot:8080", token="rt"),
+                                          voice=Endpoint(url="http://voice:7480", token="vt")),
+                          faces_dir=str(tmp_path / "faces"))
+    app = create_app(cfg, robot_transport=httpx.MockTransport(robot or Robot()), voice_transport=httpx.MockTransport(soma),
+                     run_buildups=False)
+    return TestClient(app), soma
+
+
+def test_the_page_is_offered_every_body_soma_lists(tmp_path, monkeypatch):
+    c, _ = _with_soma(tmp_path, monkeypatch)
+    with c:
+        bodies = c.get("/api/studio/bot", headers=AUTH).json()["bodies"]
+    assert [(b["name"], b["driven"], b["bench"]) for b in bodies] == [("main", True, False), ("beta", False, True)]
+
+
+def test_a_pose_tried_on_another_body_goes_through_soma_with_somas_bearer_only(tmp_path, monkeypatch):
+    driven = Robot()
+    c, soma = _with_soma(tmp_path, monkeypatch, driven)
+    with c:
+        r = c.post("/api/studio/bot/try", params={"body": "beta"}, headers=AUTH, content=json.dumps({"name": "smug", "hold": True}))
+        c.post("/api/studio/bot/leds", params={"body": "beta"}, headers=AUTH, content=json.dumps({"lights": None}))
+    assert r.status_code == 200
+    assert soma.robots["beta"].poses[0]["name"] == "smug" and soma.robots["beta"].frames   # beta got them
+    assert driven.poses == [] and driven.frames == []                                       # the driven one didn't
+    through = [s for s in soma.seen if s[0].startswith("/robots/")]
+    assert through and all(auth == "Bearer vt" and tok is None for _, auth, tok in through)  # no robot token here
+
+
+def test_a_face_sent_to_another_body_lands_there(tmp_path, monkeypatch):
+    _a_face(tmp_path)
+    driven = Robot()
+    c, soma = _with_soma(tmp_path, monkeypatch, driven)
+    with c:
+        assert c.post("/api/studio/bot/send", params={"dir": "mine", "body": "beta"}, headers=AUTH).status_code == 200
+        import time as _t
+        for _ in range(600):        # as the send test above: the build, then the reboot wait
+            job = c.get("/api/studio/bot", headers=AUTH).json()["job"]
+            if not job["running"]:
+                break
+            _t.sleep(0.1)
+    assert job["ok"] is True and soma.robots["beta"].got and driven.got is None
+
+
+def test_a_body_name_that_isnt_one_is_refused_before_anything_is_sent(tmp_path, monkeypatch):
+    c, soma = _with_soma(tmp_path, monkeypatch)
+    with c:
+        bad = c.post("/api/studio/bot/try", params={"body": "../driven"}, headers=AUTH, content=json.dumps({"name": "smug"}))
+        nobody = c.post("/api/studio/bot/try", params={"body": "gamma"}, headers=AUTH, content=json.dumps({"name": "smug"}))
+    assert bad.status_code == 400 and not [s for s in soma.seen if "/robots/../" in s[0]]
+    assert nobody.status_code == 502 and "no body called gamma" in nobody.json()["detail"]

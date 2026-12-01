@@ -309,3 +309,12 @@ def test_building_the_body_is_somas_not_ours():
     with client(Body()) as c:
         paths = all_paths(c.app)
     assert not any(p.startswith(("/api/soma/setup", "/api/soma/card", "/api/soma/firmware")) for p in paths), paths
+
+
+def test_a_button_in_the_feed_reads_as_one_and_never_counts_toward_a_buildup():
+    # seren-soma 1.5.1.dev10 puts appendage buttons in the touch feed: {"kind": "button", "name", "edge"}.
+    from seren_psycheion import buildups as bu
+    assert "button" not in bu.HEAD_KINDS
+    with client(Body()) as c:
+        page = c.get("/viewer").text
+    assert 'case "button": return `${e.name || "a button"}: `' in page

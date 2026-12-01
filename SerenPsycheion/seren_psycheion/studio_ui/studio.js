@@ -1191,6 +1191,23 @@ function firstEmotionWith(dec) {
 // ----------------------------------------------------------------- right: emotions + motion
 // A robot isn't needed to make a face. This is for trying one on, for whoever has one.
 let BOT = { url: "", hasToken: false }, BOT_MSG = "", BOT_BAD = false, BOT_BUSY = false;
+// Which body the buttons below go to: "" is the robot Psycheion drives; any other body Soma lists goes
+// through Soma, with that body's own token kept there. Remembered, so a bench body stays picked.
+let BODY = localStorage.studioBody || "";
+const bodyQ = (sep = "?") => BODY ? `${sep}body=${encodeURIComponent(BODY)}` : "";
+const bodyName = () => BODY || ((BOT.bodies || []).find(b => b.driven) || {}).name || "the robot";
+function bodyPicker() {
+  const others = (BOT.bodies || []).filter(b => !b.driven);
+  if (!others.length) { BODY = ""; return null; }
+  if (BODY && !others.some(b => b.name === BODY)) BODY = "";
+  const driven = (BOT.bodies || []).find(b => b.driven);
+  const sel = el("select", { id: "botBody", title: "Which body Try, Let go, Send and Previous face go to",
+                             onchange: e => { BODY = e.target.value; localStorage.studioBody = BODY; botSay(`Now working on ${bodyName()}.`); } },
+    el("option", { value: "" }, driven ? `${driven.name} (driven)` : "the driven robot"),
+    ...others.map(b => el("option", { value: b.name }, b.name + (b.bench ? " (bench)" : "") + (b.occupant ? "" : " (vacant)"))));
+  sel.value = BODY;
+  return el("label", { class: "row tiny" }, el("span", { class: "muted" }, "Body"), sel);
+}
 function botSay(msg, bad = false) {
   BOT_MSG = msg; BOT_BAD = bad;
   const m = $("#botMsg"); if (m) { m.textContent = msg; m.className = "tiny " + (bad ? "b" : "muted"); }
@@ -1210,6 +1227,7 @@ async function watchBotJob() {
 function robotPanel(pose) {
   const act = (label, title, fn, primary) => el("button", { type: "button", class: "botAct" + (primary ? " primary" : ""), title, onclick: fn }, label);
   const sec = el("section", {}, el("h2", {}, "Robot"),
+    bodyPicker() || "",        // el() appends what it's handed, and null would show as "null"
     el("p", { class: "tiny muted" }, BOT.url ? `The robot at ${BOT.url}, as Psycheion's config names it${BOT.hasToken ? "" : " (no token set there)"}.`
                                              : "No robot set up in Psycheion's config: faces can be made and saved, not sent."),
     el("div", { class: "row" },
@@ -1217,23 +1235,23 @@ function robotPanel(pose) {
         const tw = pose.motion && pose.motion.twitch;
         botSay("Asking the robot…");
         // held: locked on the robot, so a touch, a shake or the voice code's neutral doesn't take it away
-        await api("/api/studio/bot/try", { method: "POST", body: JSON.stringify({ name: EMO, hold: true, twitch: tw || null, lights: pose.lights || null,
+        await api("/api/studio/bot/try" + bodyQ(), { method: "POST", body: JSON.stringify({ name: EMO, hold: true, twitch: tw || null, lights: pose.lights || null,
           look: pose.look || null, brow: pose.brow || null, mouthCycle: (pose.motion && pose.motion.mouth_cycle) || 0,
           roll: (pose.motion && pose.motion.roll) || 0 }) });
-        botSay(`Holding ${EMO} on the robot until you let it go.`);
+        botSay(`Holding ${EMO} on ${bodyName()} until you let it go.`);
       }),
       act("Let go", "Back to neutral: the robot stops holding the pose that was tried, and touches show again", async () => {
-        await api("/api/studio/bot/try", { method: "POST", body: JSON.stringify({ name: "neutral" }) });
-        botSay("Let go: the robot is back to neutral.");
+        await api("/api/studio/bot/try" + bodyQ(), { method: "POST", body: JSON.stringify({ name: "neutral" }) });
+        botSay(`Let go: ${bodyName()} is back to neutral.`);
       }),
       act("Send this face", "Save, build it, send it over, reboot. The old face stays on the card.", async () => {
         if (DIRTY && !(await saveFace())) { botSay("Not sent: the face wasn't saved."); return; }
-        await api(`/api/studio/bot/send?dir=${encodeURIComponent(DIR)}`, { method: "POST", body: "{}" });
+        await api(`/api/studio/bot/send?dir=${encodeURIComponent(DIR)}${bodyQ("&")}`, { method: "POST", body: "{}" });
         await watchBotJob();
       }, true),
       act("Previous face", "Swap the face on the card with the one before it", async () => {
-        if (!confirm("Put the robot's previous face back? It reboots to do it.")) return;
-        await api("/api/studio/bot/restore", { method: "POST", body: "{}" });
+        if (!confirm(`Put ${bodyName()}'s previous face back? It reboots to do it.`)) return;
+        await api("/api/studio/bot/restore" + bodyQ(), { method: "POST", body: "{}" });
         await watchBotJob();
       })),
     el("div", { id: "botMsg", class: "tiny " + (BOT_BAD ? "b" : "muted") }, BOT_MSG));
@@ -1270,7 +1288,7 @@ function mostCommon(colors) {
 const inkFor = hex => { const [r, g, b] = hexRGB(hex); return 0.299 * r + 0.587 * g + 0.114 * b > 140 ? "#000" : "#fff"; };
 function ledMap(L, edit) {
   const box = el("div", { class: "sub ledBox" });
-  const send = lights => api("/api/studio/bot/leds", { method: "POST", body: JSON.stringify({ lights }) });
+  const send = lights => api("/api/studio/bot/leds" + bodyQ(), { method: "POST", body: JSON.stringify({ lights }) });
   // every LED written out, so none falls back on a color that's no longer shown anywhere
   const setColors = (which, hex) => edit(l => {
     const now = ledColors(l);

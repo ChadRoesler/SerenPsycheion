@@ -170,6 +170,9 @@ function describe(e) {
     case "touch_spot": return `screen: ${e.spot || "spot " + e.index}`;
     case "nose_boop": return "screen: nose";
     case "forehead_kiss": return "screen: forehead";
+    // an appendage button (seren-soma 1.5.1): its name in the robot's list, and which edge
+    case "button": return `${e.name || "a button"}: ` + (e.edge === "press" ? "pressed"
+      : e.edge === "hold" ? "held" : e.edge === "release" ? `let go${e.ms ? ` after ${(e.ms / 1000).toFixed(1)} s` : ""}` : (e.edge || "?"));
     default: return e.kind;
   }
 }

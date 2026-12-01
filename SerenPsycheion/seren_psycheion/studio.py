@@ -38,6 +38,7 @@ from urllib.parse import unquote
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+from seren_sinew.soma.client import SomaRobot
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 try:
@@ -260,12 +261,16 @@ def build_bundle(face_dir: Path) -> bytes:
     return data
 
 
+BODY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}")
+
+
 def robot_says(e: Exception, url: str) -> str:
     if isinstance(e, httpx.HTTPStatusError):
         if e.response.status_code == 401:
             return "the robot refused the token"
         try:
-            return e.response.json().get("error") or f"the robot said {e.response.status_code}"
+            j = e.response.json()
+            return j.get("error") or j.get("detail") or f"the robot said {e.response.status_code}"
         except ValueError:
             return f"the robot said {e.response.status_code}"
     return f"can't reach the robot at {url or '(none set up)'}"
@@ -569,16 +574,45 @@ def studio_router(cfg) -> APIRouter:
 
     # -- the robot ------------------------------------------------------------------------------------
 
-    def robot(request: Request):
-        return request.app.state.robot
+    # Which body. None (or the driven body's own name) is the robot Psycheion drives, as before. Any
+    # other body Soma lists goes through Soma's pass-through, /robots/<name>/api/..., with Soma's own
+    # bearer: Soma adds that body's token, so no robot token ever comes here (Chad, 30 Nov 2026: a
+    # beta body on the bench to try faces on, beside the one that's lived in).
+    through: dict[str, Any] = {}
+
+    def robot(request: Request, body: Optional[str] = None):
+        if not body:
+            return request.app.state.robot
+        if not BODY_NAME.fullmatch(body):
+            raise HTTPException(400, "a body's name is letters, digits, - and _")
+        via = getattr(SomaRobot, "via_soma", None)
+        if via is None:
+            raise HTTPException(501, "sending to another body needs seren-sinew with SomaRobot.via_soma")
+        if body not in through:
+            through[body] = via(cfg.soma.voice.url, cfg.soma.voice.resolve, body)
+        return through[body]
+
+    def where(body: Optional[str]) -> str:
+        return f"{body}, through Soma" if body else cfg.soma.robot.url
 
     @r.get("/api/studio/bot")
-    async def bot():
+    async def bot(request: Request):
+        """The robot, and every body Soma lists: what the page's body picker offers."""
         url = cfg.soma.robot.url
-        return {"url": url, "hasToken": bool(cfg.soma.robot.resolve()), "fromConfig": True, "job": job.as_dict()}
+        bodies: list[dict] = []
+        ask = getattr(request.app.state.voice, "bodies", None)
+        if ask is not None:
+            try:
+                table = await ask()
+                bodies = [{"name": b.name, "driven": bool(b.driven), "bench": bool(b.bench), "occupant": b.occupant,
+                           "url": b.url} for b in table.bodies]
+            except (httpx.HTTPError, ValueError):
+                bodies = []             # a Soma from before the table, or away: the one robot, as before
+        return {"url": url, "hasToken": bool(cfg.soma.robot.resolve()), "fromConfig": True, "job": job.as_dict(),
+                "bodies": bodies}
 
     @r.post("/api/studio/bot/try")
-    async def bot_try(request: Request):
+    async def bot_try(request: Request, body: Optional[str] = None):
         """Show a pose on the robot as the page has it. hold: true locks it there (the firmware's
         "hold", 0.0.0-dev.1112.1653 on): touches, the voice code's return to neutral and anything
         else posting a pose show nothing until it's let go, which is {"name": "neutral"} with hold
@@ -587,16 +621,17 @@ def studio_router(cfg) -> APIRouter:
         b = json.loads(await request.body() or b"{}")
         try:
             lit = facetool.lights_rgb(b.get("lights")) or [0, 0, 0]
-            await robot(request).emotion(b["name"], hold=bool(b.get("hold")), lights=lit, lightsPulse=facetool.lights_pulse(b.get("lights")),
+            rb = robot(request, body)
+            await rb.emotion(b["name"], hold=bool(b.get("hold")), lights=lit, lightsPulse=facetool.lights_pulse(b.get("lights")),
                                          look=facetool.sided_pair(b.get("look")), brow=facetool.sided_pair(b.get("brow")),
                                          mouthCycle=int(b.get("mouthCycle") or 0), roll=int(b.get("roll") or 0))
-            await robot(request).twitch(b.get("twitch"))
+            await rb.twitch(b.get("twitch"))
         except (httpx.HTTPError, ValueError, KeyError) as e:
-            raise HTTPException(502, robot_says(e, cfg.soma.robot.url))
+            raise HTTPException(502, robot_says(e, where(body)))
         return {"ok": True}
 
     @r.post("/api/studio/bot/leds")
-    async def bot_leds(request: Request):
+    async def bot_leds(request: Request, body: Optional[str] = None):
         """{"lights": a pose's lights, or null}: light the rails on the robot LED by LED, as the page
         has them (lights.leds), or put the pose's eight out. The firmware shows a pose in one color;
         until it learns each LED's, this is how a drawn rail is seen."""
@@ -606,18 +641,17 @@ def studio_router(cfg) -> APIRouter:
         except (ValueError, TypeError, AttributeError) as e:
             raise HTTPException(400, f"those lights aren't ones to send: {e}")
         try:
-            await robot(request).leds(frame)
+            await robot(request, body).leds(frame)
         except (httpx.HTTPError, ValueError) as e:
-            raise HTTPException(502, robot_says(e, cfg.soma.robot.url))
+            raise HTTPException(502, robot_says(e, where(body)))
         return {"ok": True}
 
-    async def run_send(request: Request, face_dir: Path):
-        rb = robot(request)
+    async def run_send(rb, face_dir: Path, body: Optional[str] = None):
         try:
             job.phase = "Building the face…"
             data = await asyncio.to_thread(build_bundle, face_dir)
             was_up = (await rb.status()).uptimeMs
-            job.phase = f"Sending {len(data) // 1024} KB to the robot…"
+            job.phase = f"Sending {len(data) // 1024} KB to {body or 'the robot'}…"
             await rb.send_face(data)
             job.phase = "Rebooting the robot…"
             await rb.reboot()
@@ -629,14 +663,13 @@ def studio_router(cfg) -> APIRouter:
         except facetool.FaceError as e:
             job.phase, job.ok = f"the build failed: {e}", False
         except (httpx.HTTPError, ValueError) as e:
-            job.phase, job.ok = robot_says(e, cfg.soma.robot.url) + ".", False
+            job.phase, job.ok = robot_says(e, where(body)) + ".", False
         except RuntimeError as e:
             job.phase, job.ok = str(e), False
         finally:
             job.running = False
 
-    async def run_restore(request: Request):
-        rb = robot(request)
+    async def run_restore(rb, body: Optional[str] = None):
         try:
             was_up = (await rb.status()).uptimeMs
             job.phase = "Asking the robot for its previous face…"
@@ -648,7 +681,7 @@ def studio_router(cfg) -> APIRouter:
             result = s.facePush or "the robot came back without saying what happened"
             job.phase, job.ok = result[0].upper() + result[1:] + ".", result.startswith("previous")
         except (httpx.HTTPError, ValueError) as e:
-            job.phase, job.ok = robot_says(e, cfg.soma.robot.url) + ".", False
+            job.phase, job.ok = robot_says(e, where(body)) + ".", False
         except RuntimeError as e:
             job.phase, job.ok = str(e), False
         finally:
@@ -662,17 +695,17 @@ def studio_router(cfg) -> APIRouter:
         asyncio.ensure_future(coro)
 
     @r.post("/api/studio/bot/send")
-    async def bot_send(request: Request, dir: str):
+    async def bot_send(request: Request, dir: str, body: Optional[str] = None):
         try:
             d = store.inside(dir)
         except PermissionError as e:
             raise failed(e)
-        start(run_send(request, d))
+        start(run_send(robot(request, body), d, body))
         return {"ok": True}
 
     @r.post("/api/studio/bot/restore")
-    async def bot_restore(request: Request):
-        start(run_restore(request))
+    async def bot_restore(request: Request, body: Optional[str] = None):
+        start(run_restore(robot(request, body), body))
         return {"ok": True}
 
     return r
