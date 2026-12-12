@@ -46,7 +46,7 @@ hand did, so a wider bind with no `server.bearer_token_env` refuses to start
 ## Routes
 
 | | |
-|---|---|
+| --- | --- |
 | `GET /viewer` | The console, and Face Studio in its Faces tab. A tab can be linked to: `/viewer#faces`. |
 | `GET /api/soma` | The robot's status and the voice server's status and settings, each with why it didn't answer if it didn't. |
 | `POST /api/soma/robot/settings` | `dimmer`, `volume` (0 to 100), `brightness` (5 to 100); saved on the robot. |
